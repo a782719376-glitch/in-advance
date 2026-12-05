@@ -1,0 +1,58 @@
+name: Sivan Store - Android App Indexer
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sivan-android-indexer
+  cancel-in-progress: false
+
+jobs:
+  build-index:
+    name: Collect & Update APK Index
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify indexer.py exists
+        run: test -f indexer.py || (echo "indexer.py not found" && exit 1)
+
+      - name: Run GitHub Android APK Indexer
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 indexer.py
+
+      - name: Publish Run Summary
+        if: always()
+        run: |
+          if [ -f "data/manifest.json" ]; then
+            python3 -c 'import json,os; m=json.load(open("data/manifest.json",encoding="utf-8")); open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8").write("### Sivan Store Index Summary\n- Total Apps: " + str(m.get("totalApps",0)) + " / " + str(m.get("targetApps",100000)) + "\n- Chunks: " + str(len(m.get("chunks",[]))) + "\n- Progress: " + str(m.get("progress","")) + "\n- Has More: " + str(m.get("hasMore")) + "\n")'
+          fi
+
+      - name: Commit and push updated index
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if git diff --staged --quiet; then
+            echo "No new changes to commit."
+          else
+            git commit -m "chore(index): update android apk catalog"
+            git pull --rebase origin "${{ github.ref_name }}" || true
+            git push
+          fi
