@@ -1,5 +1,5 @@
 {
-  "totalApps": 6027,
+  "totalApps": 8054,
   "targetApps": 100000,
   "chunkSize": 100,
   "chunks": [
@@ -63,10 +63,30 @@
     "chunks/chunk-00058.json",
     "chunks/chunk-00059.json",
     "chunks/chunk-00060.json",
-    "chunks/chunk-00061.json"
+    "chunks/chunk-00061.json",
+    "chunks/chunk-00062.json",
+    "chunks/chunk-00063.json",
+    "chunks/chunk-00064.json",
+    "chunks/chunk-00065.json",
+    "chunks/chunk-00066.json",
+    "chunks/chunk-00067.json",
+    "chunks/chunk-00068.json",
+    "chunks/chunk-00069.json",
+    "chunks/chunk-00070.json",
+    "chunks/chunk-00071.json",
+    "chunks/chunk-00072.json",
+    "chunks/chunk-00073.json",
+    "chunks/chunk-00074.json",
+    "chunks/chunk-00075.json",
+    "chunks/chunk-00076.json",
+    "chunks/chunk-00077.json",
+    "chunks/chunk-00078.json",
+    "chunks/chunk-00079.json",
+    "chunks/chunk-00080.json",
+    "chunks/chunk-00081.json"
   ],
   "searchDir": "search/",
   "searchPrefixLen": 2,
   "hasMore": true,
-  "progress": "12/440"
+  "progress": "58/440"
 }
