@@ -1,9 +1,6 @@
 {
-  "totalApps": 1539,
-  "totalVersions": 7286,
-  "scannedTotal": 1539,
-  "removedCount": 0,
-  "removalBreakdown": {},
+  "totalApps": 2203,
+  "targetApps": 100000,
   "chunkSize": 100,
   "chunks": [
     "chunks/chunk-00001.json",
@@ -21,16 +18,17 @@
     "chunks/chunk-00013.json",
     "chunks/chunk-00014.json",
     "chunks/chunk-00015.json",
-    "chunks/chunk-00016.json"
+    "chunks/chunk-00016.json",
+    "chunks/chunk-00017.json",
+    "chunks/chunk-00018.json",
+    "chunks/chunk-00019.json",
+    "chunks/chunk-00020.json",
+    "chunks/chunk-00021.json",
+    "chunks/chunk-00022.json",
+    "chunks/chunk-00023.json"
   ],
   "searchDir": "search/",
   "searchPrefixLen": 2,
-  "searchFields": [
-    "name",
-    "desc",
-    "cats"
-  ],
-  "verifiedClean": true,
-  "elapsedSeconds": 29.6,
-  "hasMore": false
+  "hasMore": true,
+  "progress": "400/440"
 }
