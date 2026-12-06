@@ -1,17 +1,9 @@
 {
   "totalApps": 1539,
   "totalVersions": 7286,
-  "scannedTotal": 34786,
-  "removedCount": 33247,
-  "removalBreakdown": {
-    "malware_or_hack_keywords": 215,
-    "bad_apk_type": 1852,
-    "brand_impersonation": 129,
-    "dead_or_unreachable_link": 30229,
-    "missing_android_manifest": 265,
-    "not_valid_apk_binary": 145,
-    "too_small_fake": 412
-  },
+  "scannedTotal": 1539,
+  "removedCount": 0,
+  "removalBreakdown": {},
   "chunkSize": 100,
   "chunks": [
     "chunks/chunk-00001.json",
@@ -39,6 +31,6 @@
     "cats"
   ],
   "verifiedClean": true,
-  "elapsedSeconds": 607.4,
+  "elapsedSeconds": 29.6,
   "hasMore": false
 }
