@@ -1,0 +1,57 @@
+name: Sivan Store - Smart Merge & Enrich
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sivan-smart-merge
+  cancel-in-progress: false
+
+jobs:
+  smart-merge:
+    name: Smart Merge All Indexes & Local Data
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify smart_merge.py exists
+        run: test -f smart_merge.py || (echo "smart_merge.py not found" && exit 1)
+
+      - name: Run Smart Merger
+        run: python3 smart_merge.py
+
+      - name: Publish Smart Merge Summary
+        if: always()
+        run: |
+          if [ -f "data/manifest.json" ]; then
+            python3 -c 'import json,os; m=json.load(open("data/manifest.json",encoding="utf-8")); open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8").write("### Sivan Store Smart Merge Summary\n- Total Unique Apps: " + str(m.get("totalApps",0)) + "\n- With Screenshots: " + str(m.get("withScreenshots",0)) + "\n- Total APK Versions: " + str(m.get("totalVersions",0)) + "\n- Repos Merged: " + str(m.get("reposMerged",0)) + "\n- Chunks (100/file): " + str(len(m.get("chunks",[]))) + "\n")'
+          fi
+
+      - name: Commit and push unified catalog
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data/
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore(smart-merge): unified enriched android catalog"
+            git fetch origin "${{ github.ref_name }}"
+            git merge --no-edit -X ours "origin/${{ github.ref_name }}" || true
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
