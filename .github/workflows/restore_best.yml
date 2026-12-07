@@ -1,0 +1,154 @@
+name: Sivan Store - Restore Best Catalog
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sivan-restore-best
+  cancel-in-progress: false
+
+jobs:
+  restore-best:
+    name: Restore Largest App Catalog & Sort
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Find & Restore Largest Catalog + Sort
+        run: |
+          python3 - << 'EOF'
+          import json, os, re, shutil, subprocess
+
+          commits = subprocess.check_output(["git", "rev-list", "-n", "100", "HEAD"]).decode().splitlines()
+          best_hash, best_total = None, -1
+          for h in commits:
+              try:
+                  raw = subprocess.check_output(["git", "show", f"{h}:data/manifest.json"], stderr=subprocess.DEVNULL).decode("utf-8")
+                  t = int(json.loads(raw).get("totalApps") or 0)
+                  if t > best_total:
+                      best_total = t
+                      best_hash = h
+              except Exception:
+                  pass
+
+          if not best_hash or best_total <= 0:
+              raise RuntimeError("No valid data/manifest.json found in history")
+
+          print(f"Restoring {best_total} apps from commit {best_hash}...")
+          subprocess.check_call(["git", "checkout", best_hash, "--", "data/"])
+
+          out_dir = "data"
+          chunks_dir = os.path.join(out_dir, "chunks")
+          search_dir = os.path.join(out_dir, "search")
+          cache_file = os.path.join(out_dir, "apps_cache.json")
+          manifest_file = os.path.join(out_dir, "manifest.json")
+
+          apps = []
+          if os.path.exists(cache_file):
+              with open(cache_file, "r", encoding="utf-8") as f:
+                  apps = json.load(f)
+          elif os.path.exists(manifest_file):
+              man = json.load(open(manifest_file, "r", encoding="utf-8"))
+              for ch in man.get("chunks") or []:
+                  p = os.path.join(out_dir, ch)
+                  if os.path.exists(p):
+                      apps.extend(json.load(open(p, "r", encoding="utf-8")))
+
+          seen = set()
+          unique_apps = []
+          for a in apps:
+              aid = a.get("id")
+              if aid and aid not in seen:
+                  seen.add(aid)
+                  unique_apps.append(a)
+
+          unique_apps.sort(
+              key=lambda x: (
+                  -(1 if x.get("shotUrls") else 0),
+                  -int(x.get("stars") or (int(x.get("dlCount") or 0) // 20)),
+                  (x.get("nameEn") or "").lower(),
+              )
+          )
+
+          shutil.rmtree(chunks_dir, ignore_errors=True)
+          shutil.rmtree(search_dir, ignore_errors=True)
+          os.makedirs(chunks_dir, exist_ok=True)
+          os.makedirs(search_dir, exist_ok=True)
+
+          chunk_files = []
+          for i in range(0, len(unique_apps), 100):
+              cname = f"chunk-{len(chunk_files)+1:05d}.json"
+              with open(os.path.join(chunks_dir, cname), "w", encoding="utf-8") as f:
+                  json.dump(unique_apps[i:i+100], f, ensure_ascii=False, separators=(",", ":"))
+              chunk_files.append(f"chunks/{cname}")
+
+          shards = {}
+          for app in unique_apps:
+              text = f"{app.get('nameEn','')} {app.get('name','')} {app.get('descEn','')} {app.get('desc','')} {' '.join(app.get('cats') or [])}"
+              tokens = set()
+              for w in re.findall(r"[a-z0-9\u0600-\u06ff]{2,}", text.lower()):
+                  tokens.add(w[:2])
+              if not tokens:
+                  tokens.add("_")
+              for tok in list(tokens)[:8]:
+                  arr = shards.setdefault(tok, [])
+                  if len(arr) < 350:
+                      arr.append(app)
+
+          for tok, items in shards.items():
+              with open(os.path.join(search_dir, f"{tok}.json"), "w", encoding="utf-8") as f:
+                  json.dump(items, f, ensure_ascii=False, separators=(",", ":"))
+
+          cache_bytes = json.dumps(unique_apps, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+          if len(cache_bytes) < 90 * 1024 * 1024:
+              with open(cache_file, "wb") as f:
+                  f.write(cache_bytes)
+
+          total_vers = sum(max(1, len(a.get("versions") or [])) for a in unique_apps)
+          with open(manifest_file, "w", encoding="utf-8") as f:
+              json.dump({
+                  "totalApps": len(unique_apps),
+                  "totalVersions": total_vers,
+                  "chunkSize": 100,
+                  "chunks": chunk_files,
+                  "searchDir": "search/",
+                  "searchPrefixLen": 2,
+                  "searchFields": ["name", "desc", "cats"],
+                  "restoredFrom": best_hash[:7],
+                  "hasMore": False,
+              }, f, ensure_ascii=False, indent=2)
+          print(f"Restored and sorted {len(unique_apps)} apps successfully!")
+          EOF
+
+      - name: Publish Restore Summary
+        if: always()
+        run: |
+          if [ -f "data/manifest.json" ]; then
+            python3 -c 'import json,os; m=json.load(open("data/manifest.json",encoding="utf-8")); open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8").write("### Sivan Store Restored Catalog\n- Total Apps: " + str(m.get("totalApps",0)) + "\n- Total APK Versions: " + str(m.get("totalVersions",0)) + "\n- Chunks: " + str(len(m.get("chunks",[]))) + "\n")'
+          fi
+
+      - name: Commit and push restored catalog
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data/
+          if git diff --staged --quiet; then
+            echo "Already up to date."
+          else
+            git commit -m "chore(restore): restored largest sorted catalog"
+            git pull --rebase origin "${{ github.ref_name }}" || true
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
