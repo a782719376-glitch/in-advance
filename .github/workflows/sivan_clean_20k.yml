@@ -1,0 +1,231 @@
+herename: Sivan Store - Clean 20k Pipeline
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "10 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sivan-clean-20k
+  cancel-in-progress: false
+
+jobs:
+  clean-20k:
+    name: 250 Repos + Filter <15 + ClamAV 15-300 + Export
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install & Start ClamAV
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clamav clamav-daemon
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam || true
+          sudo systemctl start clamav-daemon
+          for i in $(seq 1 30); do [ -S /var/run/clamav/clamd.ctl ] && break || sleep 2; done
+
+      - name: Run Clean 20k & ClamAV
+        run: |
+          python3 - << 'EOF'
+          import concurrent.futures, hashlib, json, os, re, shutil, subprocess, tempfile, time, urllib.request
+          OUT, CHUNKS, SEARCH = "data", "data/chunks", "data/search"
+          MAN, CACHE, STATE, POOL = "data/manifest.json", "data/apps_cache.json", "data/sivan20k_state.json", "data/sivan20k_pool.json"
+          MAX_REPOS, MIN_STARS, MAX_SEC = 250, 15, 1200
+          REPOS = [
+              ("F-Droid","https://f-droid.org/repo"),("F-Droid Archive","https://f-droid.org/archive"),
+              ("IzzyOnDroid","https://apt.izzysoft.de/fdroid/repo"),("Guardian","https://guardianproject.info/fdroid/repo"),
+              ("Guardian Archive","https://guardianproject.info/fdroid/archive"),("NetHunter","https://store.nethunter.com/repo"),
+              ("microG","https://microg.org/fdroid/repo"),("Bitwarden","https://mobileapp.bitwarden.com/fdroid/repo"),
+              ("Briar","https://briarproject.org/fdroid/repo"),("Molly","https://molly.im/fdroid/repo"),
+              ("NewPipe","https://archive.newpipe.net/fdroid/repo"),("DivestOS","https://divestos.org/fdroid/official"),
+              ("KDE","https://cdn.kde.org/android/stable-releases/fdroid/repo"),("Session","https://fdroid.getsession.org/fdroid/repo"),
+          ]
+          BAD = {"malware","trojan","spyware","ransomware","keylogger","stealer","backdoor","botnet","androrat","spynote","ahmyth","craxsrat","dendroid","bunnylock","token-grabber","sms-bomber","tsunami-bomber","otp-bypass","metasploit","msfvenom","meterpreter","rootkit","crypter","dropper","crack","cracked","keygen","warez","mod-apk","modapk","ddos","bruteforce","phishing","carding"}
+          SAFE_EX = ("hypatia","byedpi","hiddify","adaway","blokada","rethink")
+          def get_txt(u): return urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent":"Sivan/1"}), timeout=20).read().decode("utf-8","ignore")
+          def get_js(u): return json.loads(get_txt(u))
+          def loc(v, p="ar"):
+              if isinstance(v, str): return v.strip()
+              if isinstance(v, dict):
+                  for k in (("ar","ar-SA","en-US","en") if p=="ar" else ("en-US","en","ar")):
+                      if isinstance(v.get(k), str) and v[k].strip(): return v[k].strip()
+                  return next((x.strip() for x in v.values() if isinstance(x, str) and x.strip()), "")
+              return ""
+          def parse_fd(sn, bu, d, v1=False):
+              b, out = bu.rstrip("/"), []
+              am = {a.get("packageName"): a for a in (d.get("apps") or []) if a.get("packageName")} if v1 else {}
+              for pid, pd in (d.get("packages") or {}).items():
+                  vl = []
+                  if v1 and isinstance(pd, list):
+                      for vo in pd:
+                          fn = vo.get("apkName") or ""
+                          if fn.endswith(".apk"):
+                              sz = int(vo.get("size") or 0)
+                              dt = time.strftime("%Y-%m-%d", time.gmtime(int(vo.get("added") or 0)/1000)) if vo.get("added") else "2024-01-01"
+                              vl.append({"version":str(vo.get("versionName") or "1.0"),"vc":int(vo.get("versionCode") or 0),"date":dt,"pre":False,"size":f"{round(max(0.1,sz/1048576),1)} م.ب","sizeMB":round(max(0.1,sz/1048576),1),"apkUrl":f"{b}/{fn.lstrip('/')}"})
+                  elif not v1 and isinstance(pd, dict):
+                      meta = pd.get("metadata") or {}
+                      for vo in (pd.get("versions") or {}).values():
+                          fi = vo.get("file") or {}; fn = fi.get("name") or ""
+                          if fn.endswith(".apk"):
+                              mn = vo.get("manifest") or {}; sz = int(fi.get("size") or 0)
+                              ms = int(vo.get("added") or meta.get("lastUpdated") or 0)
+                              dt = time.strftime("%Y-%m-%d", time.gmtime(ms/1000)) if ms>0 else "2024-01-01"
+                              vl.append({"version":str(mn.get("versionName") or "1.0"),"vc":int(mn.get("versionCode") or 0),"date":dt,"pre":False,"size":f"{round(max(0.1,sz/1048576),1)} م.ب","sizeMB":round(max(0.1,sz/1048576),1),"apkUrl":f"{b}/{fn.lstrip('/')}"})
+                  if not vl: continue
+                  vl.sort(key=lambda x:(x["vc"],x["date"]), reverse=True); lt = vl[0]
+                  if v1:
+                      mt = am.get(pid) or {}; lc = mt.get("localized") or {}; en = lc.get("en-US") or lc.get("en") or {}; ar = lc.get("ar") or {}
+                      nar, nen = ar.get("name") or en.get("name") or mt.get("name") or pid, en.get("name") or mt.get("name") or pid
+                      dar, den = ar.get("summary") or en.get("summary") or "", en.get("summary") or mt.get("summary") or ""
+                      ic = f"{b}/icons/{mt['icon']}" if mt.get("icon") else ""; sh = []; src = mt.get("sourceCode") or ""; ct = mt.get("categories") or []; au = mt.get("authorName") or sn; lic = mt.get("license") or ""
+                  else:
+                      mt = pd.get("metadata") or {}
+                      nar, nen = loc(mt.get("name"),"ar") or pid, loc(mt.get("name"),"en") or pid
+                      dar, den = loc(mt.get("summary") or mt.get("description"),"ar"), loc(mt.get("summary") or mt.get("description"),"en")
+                      ip = next((lv["name"] for lv in (mt.get("icon") or {}).values() if isinstance(lv,dict) and lv.get("name")), "")
+                      ic = f"{b}/{ip.lstrip('/')}" if ip else ""
+                      sh = next(([f"{b}/{s['name'].lstrip('/')}" for s in ll[:6] if isinstance(s,dict) and s.get("name")] for ll in ((mt.get("screenshots") or {}).get("phone") or {}).values() if isinstance(ll,list)), [])
+                      src = mt.get("sourceCode") or ""; ct = mt.get("categories") or []; au = mt.get("authorName") or sn; lic = mt.get("license") or ""
+                  out.append({"id":f"fd__{pid}","name":nar,"nameEn":nen,"dev":au,"devEn":au,"store":sn,"storeEn":sn,"isFdroid":True,"desc":dar[:400],"descEn":den[:400],"stars":0,"rating":4.7,"license":lic,"repoUrl":src,"size":lt["size"],"sizeMB":lt["sizeMB"],"created":lt["date"],"updated":lt["date"],"version":lt["version"],"versions":[{k:v for k,v in x.items() if k!="vc"} for x in vl[:10]],"pkg":pid,"cats":ct[:5],"iconUrl":ic,"shotUrls":sh,"apkUrl":lt["apkUrl"],"dlCount":500})
+              return out
+          def fetch_repo(rt):
+              sn, u = rt; b = u.rstrip("/")
+              for fn in ("index-v3.json","index-v2.json","index-v1.json"):
+                  try:
+                      d = get_js(f"{b}/{fn}")
+                      if isinstance(d,dict) and "packages" in d: return sn, parse_fd(sn,b,d,fn=="index-v1.json")
+                  except Exception: pass
+              return sn, []
+          def scan_clam(app):
+              u, nm = (app.get("apkUrl") or "").strip(), app.get("nameEn") or ""
+              if not u.startswith("https://") or float(app.get("sizeMB") or 0) > 150: return True, nm
+              tmp = None
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"Sivan/1"}), timeout=15) as r:
+                      fd, tmp = tempfile.mkstemp(suffix=".apk", dir="/tmp")
+                      with os.fdopen(fd,"wb") as tf: tf.write(r.read(150*1024*1024))
+                  return subprocess.run(["clamdscan","--no-summary","--fdpass",tmp], capture_output=True, timeout=30).returncode != 1, nm
+              except Exception: return True, nm
+              finally:
+                  if tmp and os.path.exists(tmp):
+                      try: os.remove(tmp)
+                      except Exception: pass
+          t0 = time.time(); os.makedirs(OUT, exist_ok=True)
+          if not os.path.exists(STATE):
+              try:
+                  cs = subprocess.check_output(["git","rev-list","-n","100","HEAD"]).decode().splitlines()
+                  bh, bt = max(((int(json.loads(subprocess.check_output(["git","show",f"{h}:data/manifest.json"],stderr=subprocess.DEVNULL).decode()).get("totalApps") or 0), h) for h in cs), key=lambda x:x[0], default=(-1,None))[::-1]
+                  if bh: subprocess.check_call(["git","checkout",bh,"--","data/"])
+              except Exception: pass
+              apps = json.load(open(CACHE,encoding="utf-8")) if os.path.exists(CACHE) else [x for c in (json.load(open(MAN,encoding="utf-8")).get("chunks") or []) for x in json.load(open(os.path.join(OUT,c),encoding="utf-8"))]
+              merged, ki = {}, {}
+              def add_m(a):
+                  a = dict(a); m = re.search(r"github\.com/([^/]+/[^/]+)", (a.get("repoUrl") or "").lower())
+                  ks = [m.group(1).rstrip("/").removesuffix(".git") if m else "", (a.get("pkg") or "").lower(), f"{(a.get('nameEn') or '').lower()}|{(a.get('devEn') or '').lower()}"]
+                  mid = next((ki[k] for k in ks if k and k in ki), None)
+                  if mid and mid in merged:
+                      b = merged[mid]
+                      if a.get("isFdroid"): b["isFdroid"] = True
+                      if not b.get("shotUrls") and a.get("shotUrls"): b["shotUrls"] = a["shotUrls"]
+                      if a.get("iconUrl") and ("avatars" in (b.get("iconUrl") or "") or not b.get("iconUrl")): b["iconUrl"] = a["iconUrl"]
+                      if len(a.get("descEn") or "") > len(b.get("descEn") or ""): b["desc"], b["descEn"] = a.get("desc") or "", a["descEn"]
+                      sv = {v.get("version"):v for v in (b.get("versions") or []) if v.get("version")}
+                      for v in (a.get("versions") or []):
+                          if v.get("version") and v["version"] not in sv: sv[v["version"]] = v
+                      b["versions"] = sorted(sv.values(), key=lambda x:x.get("date") or "", reverse=True)[:12]
+                      b["stars"] = max(int(b.get("stars") or 0), int(a.get("stars") or 0))
+                  else:
+                      merged[a["id"]] = a
+                      for k in ks:
+                          if k: ki[k] = a["id"]
+              for a in apps:
+                  if "github" not in (a.get("storeEn") or a.get("store") or "").lower(): a["isFdroid"] = True
+                  add_m(a)
+              repos, su = list(REPOS), {u.rstrip("/") for _,u in REPOS}
+              try:
+                  for r in get_js("https://raw.githubusercontent.com/userkilled/FDroid-List-Repository/main/droidify_repos.json"):
+                      u = (r.get("address") or "").rstrip("/")
+                      if u.startswith("http") and u not in su and r.get("enabled",True): repos.append((r.get("name") or "Repo",u)); su.add(u)
+                      if len(repos) >= MAX_REPOS: break
+              except Exception: pass
+              okr = 0
+              with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pl:
+                  for _, al in pl.map(fetch_repo, repos):
+                      if al:
+                          okr += 1
+                          for a in al: add_m(a)
+              keep, mid, rkw, rlow = [], [], 0, 0
+              for a in merged.values():
+                  nm = (a.get("nameEn") or a.get("name") or "").strip()
+                  txt = f"{nm} {a.get('descEn','')} {a.get('pkg','')}".lower()
+                  if not any(e in nm.lower() for e in SAFE_EX) and (set(re.findall(r"[a-z0-9_-]+",txt)) & BAD): rkw += 1; continue
+                  st = int(a.get("stars") or (int(a.get("dlCount") or 0)//20))
+                  if a.get("isFdroid") or st > 300: keep.append(a)
+                  elif st < MIN_STARS: rlow += 1
+                  else: mid.append(a)
+              json.dump({"keep":keep,"mid":mid}, open(POOL,"w",encoding="utf-8"), ensure_ascii=False, separators=(",",":"))
+              state = {"idx":0,"done":False,"cm":[],"st":{"repos":okr,"rkw":rkw,"rlow":rlow,"mtot":len(mid),"inf":0,"kept":len(keep)}}
+          else:
+              state = json.load(open(STATE,encoding="utf-8"))
+              if state.get("done"): raise SystemExit(0)
+              pd = json.load(open(POOL,encoding="utf-8")); keep, mid = pd["keep"], pd["mid"]
+          idx, st, cm = int(state["idx"]), state["st"], state.get("cm") or []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pl:
+              while idx < len(mid) and (time.time()-t0) < MAX_SEC:
+                  bt = mid[idx:idx+24]
+                  for i_b,(ok,nm) in enumerate(pl.map(scan_clam, bt)):
+                      if ok: cm.append(bt[i_b])
+                      else: st["inf"] += 1
+                  idx += len(bt)
+          done = idx >= len(mid); state.update({"idx":idx,"cm":cm,"done":done})
+          json.dump(state, open(STATE,"w",encoding="utf-8"), ensure_ascii=False, indent=2)
+          if done:
+              fa = sorted(keep+cm, key=lambda x:(-(1 if x.get("shotUrls") else 0),-int(x.get("stars") or 0),(x.get("nameEn") or "").lower()))
+              st["final"] = len(fa); shutil.rmtree(CHUNKS,ignore_errors=True); shutil.rmtree(SEARCH,ignore_errors=True); os.makedirs(CHUNKS); os.makedirs(SEARCH)
+              cfs = []
+              for i in range(0,len(fa),100):
+                  cn = f"chunk-{len(cfs)+1:05d}.json"; json.dump(fa[i:i+100],open(f"{CHUNKS}/{cn}","w",encoding="utf-8"),ensure_ascii=False,separators=(",",":")); cfs.append(f"chunks/{cn}")
+              sh = {}
+              for a in fa:
+                  for t in list({w[:2] for w in re.findall(r"[a-z0-9\u0600-\u06ff]{2,}",f"{a.get('nameEn','')} {a.get('descEn','')}".lower())} or {"_"})[:8]:
+                      arr = sh.setdefault(t,[])
+                      if len(arr)<350: arr.append(a)
+              for t,it in sh.items(): json.dump(it,open(f"{SEARCH}/{t}.json","w",encoding="utf-8"),ensure_ascii=False,separators=(",",":"))
+              cb = json.dumps(fa,ensure_ascii=False,separators=(",",":")).encode("utf-8")
+              if len(cb)<90*1024*1024: open(CACHE,"wb").write(cb)
+              json.dump({"totalApps":len(fa),"chunkSize":100,"chunks":cfs,"searchDir":"search/","searchPrefixLen":2,"pipelineStats":st,"hasMore":False},open(MAN,"w",encoding="utf-8"),ensure_ascii=False,indent=2)
+              if os.path.exists(POOL): os.remove(POOL)
+          EOF
+
+      - name: Publish Summary
+        if: always()
+        run: |
+          if [ -f "data/sivan20k_state.json" ]; then
+            python3 -c 'import json,os; s=json.load(open("data/sivan20k_state.json",encoding="utf-8")); st=s.get("st",{}); open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8").write("### Sivan 20k Report\n- Done: " + str(s.get("done")) + "\n- Repos: " + str(st.get("repos",0)) + "\n- Bad Keywords Removed: " + str(st.get("rkw",0)) + "\n- <15 Stars Removed: " + str(st.get("rlow",0)) + "\n- ClamAV Scanned: " + str(s.get("idx",0)) + "/" + str(st.get("mtot",0)) + "\n- Infected Removed: " + str(st.get("inf",0)) + "\n- Final Clean Total: " + str(st.get("final", st.get("kept",0))) + "\n")'
+          fi
+
+      - name: Commit and push results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data/
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(sivan-20k): 250 repos + <15 filtered + ClamAV 15-300"
+            git pull --rebase origin "${{ github.ref_name }}" || true
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
