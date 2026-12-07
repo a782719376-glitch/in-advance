@@ -1,0 +1,66 @@
+name: Sivan Store - Restore & Verify V4
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sivan-restore-verify-v4
+  cancel-in-progress: false
+
+jobs:
+  restore-verify-v4:
+    name: Restore 34k Apps & Fast Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - name: Restore full 34k data/ from before chore(verify)
+        run: |
+          BAD=$(git log --grep="chore(verify):" -n 1 --format="%H")
+          if [ -n "$BAD" ]; then
+            echo "Restoring data/ from parent of $BAD"
+            git checkout "${BAD}~1" -- data/
+          else
+            echo "Verify commit not found in history"
+            exit 1
+          fi
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify restore_verify_v4.py exists
+        run: test -f restore_verify_v4.py || (echo "restore_verify_v4.py not found" && exit 1)
+
+      - name: Run Fast Restore & Verify V4
+        run: python3 restore_verify_v4.py
+
+      - name: Publish Verification Summary
+        if: always()
+        run: |
+          if [ -f "data/manifest.json" ]; then
+            python3 -c 'import json,os; m=json.load(open("data/manifest.json",encoding="utf-8")); open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8").write("### Sivan Store Restore & Verify V4\n- Scanned Total: " + str(m.get("scannedTotal",0)) + "\n- Clean Apps Remaining: " + str(m.get("totalApps",0)) + "\n- Total APK Versions: " + str(m.get("totalVersions",0)) + "\n- Removed Count: " + str(m.get("removedCount",0)) + "\n- Breakdown: " + json.dumps(m.get("removalBreakdown",{})) + "\n- Elapsed Seconds: " + str(m.get("elapsedSeconds",0)) + "s\n")'
+          fi
+
+      - name: Commit and push verified catalog
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data/
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore(verify-v4): restored 34k and verified clean catalog"
+            git fetch origin "${{ github.ref_name }}"
+            git merge --no-edit -X ours "origin/${{ github.ref_name }}" || true
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
