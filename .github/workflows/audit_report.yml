@@ -1,0 +1,193 @@
+name: Sivan Store - Full Security & Stats Audit
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  audit-report:
+    name: Read-Only Audit & 35-Point Report
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Generate 35-Point Security & Category Report
+        run: |
+          python3 - << 'EOF'
+          import glob, json, os, re
+
+          apps = []
+          export_files = sorted(glob.glob("export/sivan-index-v2-part*.json"))
+          source_used = "export/ (ملف التصدير)"
+          if export_files:
+              for ef in export_files:
+                  d = json.load(open(ef, "r", encoding="utf-8"))
+                  for pkg, pdata in (d.get("packages") or {}).items():
+                      m = pdata.get("metadata") or {}
+                      vers = pdata.get("versions") or {}
+                      name = (m.get("name") or {}).get("en-US") or (m.get("name") or {}).get("ar") or pkg
+                      desc = (m.get("description") or {}).get("en-US") or (m.get("summary") or {}).get("en-US") or ""
+                      cats = m.get("categories") or []
+                      shots = (((m.get("screenshots") or {}).get("phone") or {}).get("en-US") or [])
+                      icon = ((m.get("icon") or {}).get("en-US") or {}).get("name") or ""
+                      v_urls = [(v.get("file") or {}).get("name") or "" for v in vers.values()]
+                      apps.append({
+                          "name": name, "pkg": pkg, "desc": desc, "cats": cats,
+                          "lic": m.get("license") or "", "shots": len(shots), "icon": bool(icon),
+                          "vers": len(vers), "urls": v_urls, "stars": 0, "updated": str(m.get("lastUpdated") or ""),
+                          "src": m.get("sourceCode") or ""
+                      })
+          else:
+              source_used = "data/ (ملفات البيانات)"
+              cache_file = "data/apps_cache.json"
+              raw = []
+              if os.path.exists(cache_file):
+                  raw = json.load(open(cache_file, "r", encoding="utf-8"))
+              elif os.path.exists("data/manifest.json"):
+                  man = json.load(open("data/manifest.json", "r", encoding="utf-8"))
+                  for ch in man.get("chunks") or []:
+                      p = os.path.join("data", ch)
+                      if os.path.exists(p):
+                          raw.extend(json.load(open(p, "r", encoding="utf-8")))
+              for a in raw:
+                  v_urls = [v.get("apkUrl") or "" for v in (a.get("versions") or [])] or ([a.get("apkUrl") or ""] if a.get("apkUrl") else [])
+                  apps.append({
+                      "name": a.get("nameEn") or a.get("name") or "",
+                      "pkg": a.get("pkg") or a.get("id") or "",
+                      "desc": a.get("descEn") or a.get("desc") or "",
+                      "cats": a.get("cats") or [],
+                      "lic": a.get("license") or "",
+                      "shots": len(a.get("shotUrls") or []),
+                      "icon": bool(a.get("iconUrl")),
+                      "vers": max(1, len(a.get("versions") or [])),
+                      "urls": v_urls,
+                      "stars": int(a.get("stars") or (int(a.get("dlCount") or 0) // 20)),
+                      "updated": a.get("updated") or "",
+                      "src": a.get("storeEn") or a.get("store") or ""
+                  })
+
+          MALWARE_WORDS = {"malware","trojan","spyware","ransomware","keylogger","stealer","backdoor","botnet","rat","payload","phishing","virus","androrat","spynote","ahmyth","craxsrat","worm","rootkit"}
+          HACK_WORDS = {"crack","cracked","keygen","pirate","warez","mod-apk","modapk","exploit","ddos","bruteforce","bypass","frp-bypass","cheat-engine","hack-tool","sms-bomber"}
+          BRANDS = ("whatsapp","instagram","snapchat","tiktok","facebook","pubg","free fire","freefire","roblox","netflix","spotify","paypal","binance","chatgpt")
+
+          malware_hits, hack_hits, brand_hits = [], [], []
+          bad_apk, http_bad = 0, 0
+          zero_star, low_star, mid_star, high_star, elite_star = 0, 0, 0, 0, 0
+          no_desc, with_shots, with_icon, with_lic, complete_apps = 0, 0, 0, 0, 0
+          games_cnt, games_vers = 0, 0
+          tools_cnt, tools_vers = 0, 0
+          adblock_cnt, vpn_cnt, social_cnt, media_cnt, browser_cnt, linux_cnt = 0, 0, 0, 0, 0, 0
+          recent_24_26, mid_20_23, old_pre20 = 0, 0, 0
+
+          for a in apps:
+              txt = f"{a['name']} {a['desc']} {' '.join(str(c) for c in a['cats'])} {a['pkg']}".lower()
+              words = set(re.findall(r"[a-z0-9_-]+", txt))
+              if words & MALWARE_WORDS:
+                  malware_hits.append(a["name"])
+              if words & HACK_WORDS:
+                  hack_hits.append(a["name"])
+              if a["stars"] < 100 and any(b in a["name"].lower() for b in BRANDS) and "client" not in txt and "foss" not in txt:
+                  brand_hits.append(a["name"])
+              if any(u.lower().endswith(("debug.apk","unsigned.apk")) for u in a["urls"]):
+                  bad_apk += 1
+              if any(u.lower().startswith("http://") for u in a["urls"]):
+                  http_bad += 1
+
+              st = a["stars"]
+              if st == 0: zero_star += 1
+              elif st <= 4: low_star += 1
+              elif st < 100: mid_star += 1
+              elif st < 1000: high_star += 1
+              else: elite_star += 1
+
+              if len(a["desc"].strip()) < 10: no_desc += 1
+              if a["shots"] > 0: with_shots += 1
+              if a["icon"]: with_icon += 1
+              if a["lic"]: with_lic += 1
+              if len(a["desc"].strip()) >= 10 and a["icon"] and a["vers"] >= 1: complete_apps += 1
+
+              upd = a["updated"]
+              if upd >= "2024": recent_24_26 += 1
+              elif upd >= "2020": mid_20_23 += 1
+              else: old_pre20 += 1
+
+              if any(k in txt for k in ("game","emulator","puzzle","arcade","rpg","chess","retroarch","minecraft")):
+                  games_cnt += 1; games_vers += a["vers"]
+              if any(k in txt for k in ("tool","utility","magisk","lsposed","shizuku","root","launcher","keyboard","file-manager","cleaner")):
+                  tools_cnt += 1; tools_vers += a["vers"]
+              if any(k in txt for k in ("adblock","adaway","adguard","blokada","tracker","rethink")):
+                  adblock_cnt += 1
+              if any(k in txt for k in ("vpn","dns","proxy","wireguard","v2ray","tor")):
+                  vpn_cnt += 1
+              if any(k in txt for k in ("chat","messenger","social","telegram","matrix","mastodon","whatsapp","signal")):
+                  social_cnt += 1
+              if any(k in txt for k in ("video","music","player","youtube","newpipe","iptv","podcast","audio","stream")):
+                  media_cnt += 1
+              if any(k in txt for k in ("browser","downloader","torrent")):
+                  browser_cnt += 1
+              if any(k in txt for k in ("termux","winlator","linux","ssh","vnc","remote-desktop","ubuntu")):
+                  linux_cnt += 1
+
+          total_apps = len(apps)
+          total_vers = sum(a["vers"] for a in apps)
+          flagged = len(set(malware_hits + hack_hits + brand_hits))
+          clean_est = max(0, total_apps - flagged)
+          top10 = sorted(apps, key=lambda x: -x["stars"])[:10]
+          top10_str = ", ".join(f"{x['name']} ({x['stars']})" for x in top10)
+
+          lines = [
+              "### تقرير الفحص والإحصائيات الشامل (35 نقطة - بدون حذف)",
+              f"1. **مصدر القراءة:** {source_used}",
+              f"2. **إجمالي التطبيقات المفحوصة:** {total_apps}",
+              f"3. **إجمالي إصدارات الـ APK:** {total_vers}",
+              f"4. **التطبيقات النظيفة والسليمة أمنياً:** {clean_est}",
+              f"5. **إجمالي التطبيقات المشتبه بها (فيروسات/تهكير/انتحال):** {flagged}",
+              f"6. **اشتباه فيروسات وبرمجيات خبيثة:** {len(malware_hits)} (أمثلة: {', '.join(malware_hits[:8]) or 'لا يوجد'})",
+              f"7. **اشتباه أدوات تهكير ونسخ مهكرة:** {len(hack_hits)} (أمثلة: {', '.join(hack_hits[:8]) or 'لا يوجد'})",
+              f"8. **اشتباه انتحال علامات تجارية:** {len(brand_hits)} (أمثلة: {', '.join(brand_hits[:8]) or 'لا يوجد'})",
+              f"9. **ملفات تحتوي على نسخ debug/unsigned:** {bad_apk}",
+              f"10. **روابط غير مشفرة (HTTP):** {http_bad}",
+              f"11. **مشاريع بدون نجوم (0 نجوم):** {zero_star}",
+              f"12. **مشاريع بنجوم قليلة (1-4 نجوم):** {low_star}",
+              f"13. **مشاريع متوسطة الثقة (5-99 نجمة):** {mid_star}",
+              f"14. **مشاريع عالية الثقة (100-999 نجمة):** {high_star}",
+              f"15. **تطبيقات النخبة الشهيرة (1000+ نجمة):** {elite_star}",
+              f"16. **تطبيقات مكتملة (وصف + أيقونة + إصدار):** {complete_apps}",
+              f"17. **تطبيقات بدون وصف:** {no_desc}",
+              f"18. **تطبيقات تحتوي على أيقونات:** {with_icon}",
+              f"19. **تطبيقات تحتوي على صور داخلية (Screenshots):** {with_shots}",
+              f"20. **تطبيقات بتراخيص موثقة (License):** {with_lic}",
+              "---",
+              "#### إحصائيات الفئات والتصنيفات",
+              f"21. **إجمالي الألعاب والمحاكيات:** {games_cnt}",
+              f"22. **إجمالي إصدارات الألعاب:** {games_vers}",
+              f"23. **إجمالي الأدوات والخدمات (Tools/Root/Launchers):** {tools_cnt}",
+              f"24. **إجمالي إصدارات الأدوات:** {tools_vers}",
+              f"25. **تطبيقات منع الإعلانات والخصوصية:** {adblock_cnt}",
+              f"26. **تطبيقات VPN وDNS والشبكات:** {vpn_cnt}",
+              f"27. **تطبيقات التواصل الاجتماعي والمراسلة:** {social_cnt}",
+              f"28. **تطبيقات الفيديو والموسيقى وYouTube/IPTV:** {media_cnt}",
+              f"29. **المتصفحات وأدوات التحميل والتورنت:** {browser_cnt}",
+              f"30. **أدوات لينكس والكمبيوتر للهاتف (Termux/Winlator/SSH):** {linux_cnt}",
+              f"31. **تطبيقات محدثة حديثاً (2024-2026):** {recent_24_26}",
+              f"32. **تطبيقات متوسطة الحداثة (2020-2023):** {mid_20_23}",
+              f"33. **تطبيقات قديمة (قبل 2020):** {old_pre20}",
+              f"34. **عدد ملفات التصدير في export/:** {len(export_files)}",
+              f"35. **أشهر 10 تطبيقات حسب النجوم:** {top10_str}",
+          ]
+          report = "\n".join(lines)
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write(report + "\n")
+          print(report)
+          EOF
