@@ -1,0 +1,467 @@
+herename: Sivan Store - Master 20k Clean & ClamAV
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "10 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sivan-master-20k
+  cancel-in-progress: false
+
+jobs:
+  master-20k:
+    name: 250 Repos + Filter <15 + ClamAV 15-300 + Export
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install & Start ClamAV Antivirus
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clamav clamav-daemon
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam || true
+          sudo systemctl start clamav-daemon
+          for i in $(seq 1 30); do
+            if [ -S /var/run/clamav/clamd.ctl ]; then break; fi
+            sleep 2
+          done
+
+      - name: Run Master 20k Pipeline
+        run: |
+          python3 - << 'EOF'
+          import concurrent.futures, hashlib, json, os, re, shutil, subprocess, tempfile, time, urllib.request
+
+          OUT_DIR = "data"
+          CHUNKS_DIR = os.path.join(OUT_DIR, "chunks")
+          SEARCH_DIR = os.path.join(OUT_DIR, "search")
+          MANIFEST_FILE = os.path.join(OUT_DIR, "manifest.json")
+          LOCAL_CACHE = os.path.join(OUT_DIR, "apps_cache.json")
+          STATE_FILE = os.path.join(OUT_DIR, "master20k_state.json")
+          POOL_FILE = os.path.join(OUT_DIR, "master20k_pool.json")
+
+          CHUNK_SIZE = 100
+          MAX_REPOS = 250
+          MIN_STARS = 15
+          MAX_SECONDS = 1200
+
+          CORE_FDROID_REPOS = [
+              ("F-Droid", "https://f-droid.org/repo"),
+              ("F-Droid Archive", "https://f-droid.org/archive"),
+              ("IzzyOnDroid", "https://apt.izzysoft.de/fdroid/repo"),
+              ("Guardian Project", "https://guardianproject.info/fdroid/repo"),
+              ("Guardian Project Archive", "https://guardianproject.info/fdroid/archive"),
+              ("Kali NetHunter", "https://store.nethunter.com/repo"),
+          ]
+          EXTRA_FDROID_REPOS = [
+              ("microG", "https://microg.org/fdroid/repo"),
+              ("Bitwarden", "https://mobileapp.bitwarden.com/fdroid/repo"),
+              ("Briar Project", "https://briarproject.org/fdroid/repo"),
+              ("Gadgetbridge", "https://freeyourgadget.codeberg.page/fdroid/repo"),
+              ("Molly", "https://molly.im/fdroid/repo"),
+              ("Molly FOSS", "https://molly.im/fdroid/foss/fdroid/repo"),
+              ("Session", "https://fdroid.getsession.org/fdroid/repo"),
+              ("NewPipe", "https://archive.newpipe.net/fdroid/repo"),
+              ("Collabora Office", "https://www.collaboraoffice.com/downloads/fdroid/repo"),
+              ("LibRetro", "https://fdroid.libretro.com/repo"),
+              ("KDE Android", "https://cdn.kde.org/android/stable-releases/fdroid/repo"),
+              ("Calyx Institute", "https://calyxos.gitlab.io/calyx-fdroid-repo/fdroid/repo"),
+              ("DivestOS Official", "https://divestos.org/fdroid/official"),
+              ("Fedilab Apps", "https://fdroid.fedilab.app/repo"),
+              ("Bromite", "https://fdroid.bromite.org/fdroid/repo"),
+              ("Umbrella", "https://secfirst.org/fdroid/repo"),
+          ]
+          LIST_SOURCES_JSON = ["https://raw.githubusercontent.com/userkilled/FDroid-List-Repository/main/droidify_repos.json"]
+          LIST_SOURCES_TEXT = [
+              "https://raw.githubusercontent.com/userkilled/FDroid-List-Repository/main/links.md",
+              "https://gist.githubusercontent.com/emtee40/14599261cbb230000bd4af815e15b56b/raw",
+          ]
+          BAD_WORDS = {
+              "malware","trojan","spyware","ransomware","keylogger","stealer","backdoor",
+              "botnet","androrat","spynote","ahmyth","craxsrat","dendroid","bunnylock",
+              "token-grabber","sms-bomber","tsunami-bomber","otp-bypass","metasploit",
+              "msfvenom","meterpreter","rootkit","crypter","dropper","crack","cracked",
+              "keygen","warez","mod-apk","modapk","ddos","bruteforce","phishing","carding",
+          }
+          SAFE_EXCEPTIONS = ("hypatia", "byedpi", "hiddify", "adaway", "blokada", "rethink")
+
+          def fetch_text(url, timeout=20):
+              req = urllib.request.Request(url, headers={"User-Agent": "SivanMaster20k/1.0"})
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  return resp.read().decode("utf-8", errors="ignore")
+
+          def fetch_json(url, timeout=20):
+              return json.loads(fetch_text(url, timeout=timeout))
+
+          def fmt_size(b, lang="ar"):
+              b = int(b or 0)
+              if b <= 0: return "—"
+              mb = b / (1024 * 1024)
+              if mb >= 1:
+                  v = round(mb, 1)
+                  return f"{v} MB" if lang == "en" else f"{v} م.ب"
+              kb = max(1, round(b / 1024))
+              return f"{kb} KB" if lang == "en" else f"{kb} ك.ب"
+
+          def pick_loc(val, prefer="ar"):
+              if isinstance(val, str): return val.strip()
+              if isinstance(val, dict):
+                  for k in (("ar","ar-SA","en-US","en") if prefer=="ar" else ("en-US","en","ar","ar-SA")):
+                      if isinstance(val.get(k), str) and val[k].strip(): return val[k].strip()
+                  for v in val.values():
+                      if isinstance(v, str) and v.strip(): return v.strip()
+              return ""
+
+          def norm_source_key(url):
+              if not url: return ""
+              m = re.search(r"github\.com/([^/]+/[^/]+)", url.lower())
+              return m.group(1).rstrip("/").removesuffix(".git") if m else ""
+
+          def load_local_apps():
+              if os.path.exists(LOCAL_CACHE):
+                  return json.load(open(LOCAL_CACHE, "r", encoding="utf-8"))
+              items = []
+              if os.path.exists(MANIFEST_FILE):
+                  man = json.load(open(MANIFEST_FILE, "r", encoding="utf-8"))
+                  for ch in man.get("chunks") or []:
+                      p = os.path.join(OUT_DIR, ch)
+                      if os.path.exists(p): items.extend(json.load(open(p, "r", encoding="utf-8")))
+              return items
+
+          def parse_fdroid_modern(store_name, base_url, data):
+              base = base_url.rstrip("/")
+              out = []
+              for pkg_id, pdata in (data.get("packages") or {}).items():
+                  if not isinstance(pdata, dict): continue
+                  meta, vers_map = pdata.get("metadata") or {}, pdata.get("versions") or {}
+                  if not isinstance(vers_map, dict) or not vers_map: continue
+                  ver_list = []
+                  for vobj in vers_map.values():
+                      finfo = vobj.get("file") or {}
+                      fname = finfo.get("name") or ""
+                      if not fname.endswith(".apk"): continue
+                      man = vobj.get("manifest") or {}
+                      sz = int(finfo.get("size") or 0)
+                      added_ms = int(vobj.get("added") or meta.get("lastUpdated") or 0)
+                      dt = time.strftime("%Y-%m-%d", time.gmtime(added_ms/1000)) if added_ms > 0 else "2024-01-01"
+                      ver_list.append({
+                          "version": str(man.get("versionName") or "1.0"),
+                          "versionCode": int(man.get("versionCode") or 0),
+                          "date": dt, "pre": False, "size": fmt_size(sz, "ar"),
+                          "sizeMB": round(max(0.1, sz/(1024*1024)), 1) if sz else 10,
+                          "apkUrl": f"{base}/{fname.lstrip('/')}",
+                      })
+                  if not ver_list: continue
+                  ver_list.sort(key=lambda x: (x.get("versionCode",0), x.get("date","")), reverse=True)
+                  latest = ver_list[0]
+                  name_ar = pick_loc(meta.get("name"), "ar") or pkg_id
+                  name_en = pick_loc(meta.get("name"), "en") or name_ar
+                  desc_ar = pick_loc(meta.get("summary") or meta.get("description"), "ar")
+                  desc_en = pick_loc(meta.get("summary") or meta.get("description"), "en") or desc_ar
+                  icon_path = next((lv["name"] for lv in (meta.get("icon") or {}).values() if isinstance(lv, dict) and lv.get("name")), "")
+                  shots = []
+                  for ll in ((meta.get("screenshots") or {}).get("phone") or {}).values():
+                      if isinstance(ll, list):
+                          shots = [f"{base}/{s['name'].lstrip('/')}" for s in ll[:6] if isinstance(s, dict) and s.get("name")]
+                          if shots: break
+                  src_url = meta.get("sourceCode") or meta.get("webSite") or ""
+                  out.append({
+                      "id": f"fd__{pkg_id}", "name": name_ar, "nameEn": name_en,
+                      "dev": meta.get("authorName") or store_name, "devEn": meta.get("authorName") or store_name,
+                      "store": store_name, "storeEn": store_name, "isFdroid": True,
+                      "desc": desc_ar[:400], "descEn": desc_en[:400],
+                      "stars": 0, "rating": 4.7, "license": meta.get("license") or "",
+                      "repoUrl": src_url, "sourceKey": norm_source_key(src_url),
+                      "size": latest["size"], "sizeEn": fmt_size(int(latest["sizeMB"]*1024*1024), "en"),
+                      "sizeMB": latest["sizeMB"], "created": latest["date"], "updated": latest["date"],
+                      "version": latest["version"],
+                      "versions": [{k: v for k, v in x.items() if k != "versionCode"} for x in ver_list[:10]],
+                      "pkg": pkg_id, "cats": (meta.get("categories") or [])[:5],
+                      "iconUrl": f"{base}/{icon_path.lstrip('/')}" if icon_path else "",
+                      "shotUrls": shots, "apkUrl": latest["apkUrl"], "dlCount": 500,
+                  })
+              return out
+
+          def parse_fdroid_v1(store_name, base_url, data):
+              base = base_url.rstrip("/")
+              apps_meta = {a.get("packageName"): a for a in (data.get("apps") or []) if a.get("packageName")}
+              out = []
+              for pkg_id, vers in (data.get("packages") or {}).items():
+                  if not isinstance(vers, list) or not vers: continue
+                  ver_list = []
+                  for vobj in vers:
+                      fname = vobj.get("apkName") or ""
+                      if not fname.endswith(".apk"): continue
+                      sz = int(vobj.get("size") or 0)
+                      added_ms = int(vobj.get("added") or 0)
+                      dt = time.strftime("%Y-%m-%d", time.gmtime(added_ms/1000)) if added_ms > 0 else "2024-01-01"
+                      ver_list.append({
+                          "version": str(vobj.get("versionName") or "1.0"),
+                          "versionCode": int(vobj.get("versionCode") or 0),
+                          "date": dt, "pre": False, "size": fmt_size(sz, "ar"),
+                          "sizeMB": round(max(0.1, sz/(1024*1024)), 1) if sz else 10,
+                          "apkUrl": f"{base}/{fname.lstrip('/')}",
+                      })
+                  if not ver_list: continue
+                  ver_list.sort(key=lambda x: (x.get("versionCode",0), x.get("date","")), reverse=True)
+                  latest = ver_list[0]
+                  meta = apps_meta.get(pkg_id) or {}
+                  locs = meta.get("localized") or {}
+                  en_loc, ar_loc = locs.get("en-US") or locs.get("en") or {}, locs.get("ar") or locs.get("ar-SA") or {}
+                  name_en = en_loc.get("name") or meta.get("name") or pkg_id
+                  name_ar = ar_loc.get("name") or name_en
+                  desc_en = en_loc.get("summary") or meta.get("summary") or en_loc.get("description") or ""
+                  desc_ar = ar_loc.get("summary") or desc_en
+                  icon = meta.get("icon") or ""
+                  src_url = meta.get("sourceCode") or meta.get("webSite") or ""
+                  out.append({
+                      "id": f"fd__{pkg_id}", "name": name_ar, "nameEn": name_en,
+                      "dev": meta.get("authorName") or store_name, "devEn": meta.get("authorName") or store_name,
+                      "store": store_name, "storeEn": store_name, "isFdroid": True,
+                      "desc": desc_ar[:400], "descEn": desc_en[:400],
+                      "stars": 0, "rating": 4.7, "license": meta.get("license") or "",
+                      "repoUrl": src_url, "sourceKey": norm_source_key(src_url),
+                      "size": latest["size"], "sizeEn": fmt_size(int(latest["sizeMB"]*1024*1024), "en"),
+                      "sizeMB": latest["sizeMB"], "created": latest["date"], "updated": latest["date"],
+                      "version": latest["version"],
+                      "versions": [{k: v for k, v in x.items() if k != "versionCode"} for x in ver_list[:10]],
+                      "pkg": pkg_id, "cats": (meta.get("categories") or [])[:5],
+                      "iconUrl": f"{base}/icons/{icon}" if icon else "",
+                      "shotUrls": [], "apkUrl": latest["apkUrl"], "dlCount": 500,
+                  })
+              return out
+
+          def fetch_latest_fdroid(repo_tuple):
+              sname, url = repo_tuple
+              base = url.rstrip("/")
+              for fname in ("index-v3.json", "index-v2.json", "index-v1.json"):
+                  try:
+                      data = fetch_json(f"{base}/{fname}", timeout=20)
+                      if isinstance(data, dict) and "packages" in data:
+                          apps = parse_fdroid_v1(sname, base, data) if fname == "index-v1.json" else parse_fdroid_modern(sname, base, data)
+                          return sname, apps
+                  except Exception:
+                      continue
+              return sname, []
+
+          def collect_repo_urls():
+              repos = list(CORE_FDROID_REPOS) + list(EXTRA_FDROID_REPOS)
+              seen = {u.rstrip("/") for _, u in repos}
+              for src in LIST_SOURCES_JSON:
+                  try:
+                      for r in (fetch_json(src, timeout=20) or []):
+                          u = (r.get("address") or "").rstrip("/")
+                          if u.startswith("http") and u not in seen and r.get("enabled", True):
+                              repos.append((r.get("name") or "F-Droid Repo", u)); seen.add(u)
+                          if len(repos) >= MAX_REPOS: return repos
+                  except Exception: pass
+              for src in LIST_SOURCES_TEXT:
+                  try:
+                      for raw_u in re.findall(r"https?://[^\s\?\"'>]+", fetch_text(src, timeout=20)):
+                          u = raw_u.rstrip("/")
+                          if ("fdroid" in u.lower() or u.endswith("/repo")) and u not in seen:
+                              repos.append((u.split("//",1)[-1].split("/")[0], u)); seen.add(u)
+                          if len(repos) >= MAX_REPOS: return repos
+                  except Exception: pass
+              return repos
+
+          def merge_records(base, inc):
+              if inc.get("isFdroid"): base["isFdroid"] = True
+              if not base.get("shotUrls") and inc.get("shotUrls"): base["shotUrls"] = inc["shotUrls"]
+              if inc.get("iconUrl") and ("avatars.githubusercontent.com" in (base.get("iconUrl") or "") or not base.get("iconUrl")):
+                  base["iconUrl"] = inc["iconUrl"]
+              if len(inc.get("desc") or "") > len(base.get("desc") or ""): base["desc"] = inc["desc"]
+              if len(inc.get("descEn") or "") > len(base.get("descEn") or ""): base["descEn"] = inc["descEn"]
+              if not base.get("license") and inc.get("license"): base["license"] = inc["license"]
+              seen_v = {v.get("version"): v for v in (base.get("versions") or []) if v.get("version")}
+              for v in (inc.get("versions") or []):
+                  if v.get("version") and v["version"] not in seen_v: seen_v[v["version"]] = v
+              base["versions"] = sorted(seen_v.values(), key=lambda x: x.get("date") or "", reverse=True)[:12]
+              base["cats"] = list(dict.fromkeys((base.get("cats") or []) + (inc.get("cats") or [])))[:6]
+              base["stars"] = max(int(base.get("stars") or 0), int(inc.get("stars") or 0))
+              base["dlCount"] = max(int(base.get("dlCount") or 0), int(inc.get("dlCount") or 0))
+              return base
+
+          def scan_clamav_one(app):
+              url = (app.get("apkUrl") or "").strip()
+              name = app.get("nameEn") or app.get("name") or ""
+              if not url.startswith("https://") or float(app.get("sizeMB") or 0) > 150:
+                  return True, name, ""
+              tmp = None
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "SivanMasterClamAV/1.0"})
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      fd, tmp = tempfile.mkstemp(suffix=".apk", dir="/tmp")
+                      with os.fdopen(fd, "wb") as tf:
+                          tot = 0
+                          while True:
+                              ch = resp.read(65536)
+                              if not ch: break
+                              tot += len(ch)
+                              if tot > 150*1024*1024: return True, name, ""
+                              tf.write(ch)
+                  res = subprocess.run(["clamdscan", "--no-summary", "--fdpass", tmp], capture_output=True, text=True, timeout=30)
+                  if res.returncode == 1:
+                      return False, name, (res.stdout or res.stderr).strip()
+                  return True, name, ""
+              except Exception:
+                  return True, name, ""
+              finally:
+                  if tmp and os.path.exists(tmp):
+                      try: os.remove(tmp)
+                      except Exception: pass
+
+          def export_and_save(final_apps, stats):
+              final_apps.sort(key=lambda x: (-(1 if x.get("shotUrls") else 0), -int(x.get("stars") or (int(x.get("dlCount") or 0)//20)), (x.get("nameEn") or "").lower()))
+              shutil.rmtree(CHUNKS_DIR, ignore_errors=True); shutil.rmtree(SEARCH_DIR, ignore_errors=True)
+              os.makedirs(CHUNKS_DIR, exist_ok=True); os.makedirs(SEARCH_DIR, exist_ok=True)
+              chunk_files = []
+              for i in range(0, len(final_apps), CHUNK_SIZE):
+                  cname = f"chunk-{len(chunk_files)+1:05d}.json"
+                  json.dump(final_apps[i:i+CHUNK_SIZE], open(os.path.join(CHUNKS_DIR, cname), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+                  chunk_files.append(f"chunks/{cname}")
+              shards = {}
+              for app in final_apps:
+                  text = f"{app.get('nameEn','')} {app.get('name','')} {app.get('descEn','')} {app.get('desc','')} {' '.join(app.get('cats') or [])}"
+                  tokens = {w[:2] for w in re.findall(r"[a-z0-9\u0600-\u06ff]{2,}", text.lower())} or {"_"}
+                  for tok in list(tokens)[:8]:
+                      arr = shards.setdefault(tok, [])
+                      if len(arr) < 350: arr.append(app)
+              for tok, items in shards.items():
+                  json.dump(items, open(os.path.join(SEARCH_DIR, f"{tok}.json"), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+              cache_bytes = json.dumps(final_apps, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+              if len(cache_bytes) < 90*1024*1024:
+                  open(LOCAL_CACHE, "wb").write(cache_bytes)
+              total_vers = sum(max(1, len(a.get("versions") or [])) for a in final_apps)
+              json.dump({
+                  "totalApps": len(final_apps), "totalVersions": total_vers, "chunkSize": CHUNK_SIZE,
+                  "chunks": chunk_files, "searchDir": "search/", "searchPrefixLen": 2,
+                  "searchFields": ["name", "desc", "cats"], "pipelineStats": stats, "hasMore": False,
+              }, open(MANIFEST_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+              shutil.rmtree("export", ignore_errors=True); os.makedirs("export", exist_ok=True)
+              MAX_BYTES = 85 * 1024 * 1024
+              repo_hdr = {"name": {"ar": "متجر سيفان", "en-US": "Sivan Store"}, "timestamp": int(time.time()*1000)}
+              part_idx, cur_pkgs, cur_bytes = 1, {}, 200
+              def to_ms(d):
+                  try: return int(time.mktime(time.strptime((d or "2024-01-01")[:10], "%Y-%m-%d")) * 1000)
+                  except Exception: return 1704067200000
+              for app in final_apps:
+                  pkg = (app.get("pkg") or app.get("id") or "").strip()
+                  if not pkg: continue
+                  meta = {
+                      "name": {"ar": app.get("name") or pkg, "en-US": app.get("nameEn") or pkg},
+                      "summary": {"ar": (app.get("desc") or "")[:180], "en-US": (app.get("descEn") or "")[:180]},
+                      "description": {"ar": app.get("desc") or "", "en-US": app.get("descEn") or ""},
+                      "authorName": app.get("devEn") or "Developer", "categories": app.get("cats") or [],
+                      "license": app.get("license") or "", "sourceCode": app.get("repoUrl") or "",
+                      "added": to_ms(app.get("created")), "lastUpdated": to_ms(app.get("updated")),
+                  }
+                  if app.get("iconUrl"): meta["icon"] = {"en-US": {"name": app["iconUrl"]}}
+                  if app.get("shotUrls"): meta["screenshots"] = {"phone": {"en-US": [{"name": u} for u in app["shotUrls"]]}}
+                  vers = {}
+                  vlist = list(app.get("versions") or []) or [{"version": app.get("version") or "1.0", "date": app.get("updated"), "sizeMB": app.get("sizeMB") or 10, "apkUrl": app.get("apkUrl")}]
+                  for idx_v, v in enumerate(vlist):
+                      u = v.get("apkUrl") or app.get("apkUrl")
+                      if not u: continue
+                      vid = hashlib.sha256(f"{pkg}|{v.get('version')}|{u}".encode()).hexdigest()
+                      vers[vid] = {"added": to_ms(v.get("date") or app.get("updated")), "file": {"name": u, "size": int(float(v.get("sizeMB") or 10)*1024*1024)}, "manifest": {"versionName": str(v.get("version") or "1.0"), "versionCode": max(1, len(vlist)-idx_v)}}
+                  if not vers: continue
+                  eobj = {"metadata": meta, "versions": vers}
+                  esz = len(json.dumps({pkg: eobj}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                  if cur_pkgs and cur_bytes + esz > MAX_BYTES:
+                      json.dump({"repo": repo_hdr, "packages": cur_pkgs}, open(os.path.join("export", f"sivan-index-v2-part{part_idx}.json"), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+                      part_idx += 1; cur_pkgs, cur_bytes = {}, 200
+                  cur_pkgs[pkg] = eobj; cur_bytes += esz
+              if cur_pkgs:
+                  json.dump({"repo": repo_hdr, "packages": cur_pkgs}, open(os.path.join("export", f"sivan-index-v2-part{part_idx}.json"), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+
+          t0 = time.time()
+          os.makedirs(OUT_DIR, exist_ok=True)
+          if not os.path.exists(STATE_FILE):
+              # استعادة أكبر قاعدة بيانات تلقائياً من السجل إن وجدت أكبر من الحالية
+              try:
+                  commits = subprocess.check_output(["git", "rev-list", "-n", "100", "HEAD"]).decode().splitlines()
+                  best_h, best_t = None, -1
+                  for h in commits:
+                      try:
+                          t = int(json.loads(subprocess.check_output(["git", "show", f"{h}:data/manifest.json"], stderr=subprocess.DEVNULL).decode()).get("totalApps") or 0)
+                          if t > best_t: best_t, best_h = t, h
+                      except Exception: pass
+                  if best_h and best_t > 0:
+                      subprocess.check_call(["git", "checkout", best_h, "--", "data/"])
+              except Exception: pass
+
+              merged, key_index = {}, {}
+              def add_or_merge(app):
+                  app = dict(app)
+                  src_k = app.pop("sourceKey", "") or norm_source_key(app.get("repoUrl") or "")
+                  pkg_k = (app.get("pkg") or "").lower().strip()
+                  name_k = f"{(app.get('nameEn') or '').lower().strip()}|{(app.get('devEn') or '').lower().strip()}"
+                  mid = next((key_index[k] for k in (src_k, pkg_k, name_k) if k and k in key_index), None)
+                  if mid and mid in merged: merged[mid] = merge_records(merged[mid], app)
+                  else:
+                      aid = app["id"]; merged[aid] = app
+                      for k in (src_k, pkg_k, name_k):
+                          if k: key_index[k] = aid
+
+              for a in load_local_apps():
+                  if "github" not in (a.get("storeEn") or a.get("store") or "").lower(): a["isFdroid"] = True
+                  add_or_merge(a)
+
+              ok_repos = 0
+              with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+                  for _, apps in pool.map(fetch_latest_fdroid, collect_repo_urls()):
+                      if apps:
+                          ok_repos += 1
+                          for a in apps: add_or_merge(a)
+
+              keep_safe, mid_scan = [], []
+              removed_kw, removed_low = 0, 0
+              for a in merged.values():
+                  name = (a.get("nameEn") or a.get("name") or "").strip()
+                  desc = (a.get("descEn") or a.get("desc") or "").strip()
+                  txt = f"{name} {desc} {' '.join(str(c) for c in (a.get('cats') or []))} {a.get('pkg','')}".lower()
+                  words = set(re.findall(r"[a-z0-9_-]+", txt))
+                  if not any(ex in name.lower() for ex in SAFE_EXCEPTIONS) and (words & BAD_WORDS):
+                      removed_kw += 1; continue
+                  stars = int(a.get("stars") or (int(a.get("dlCount") or 0)//20))
+                  if a.get("isFdroid"): keep_safe.append(a)
+                  elif stars < MIN_STARS: removed_low += 1
+                  elif MIN_STARS <= stars <= 300: mid_scan.append(a)
+                  else: keep_safe.append(a)
+
+              json.dump({"keep_safe": keep_safe, "mid_scan": mid_scan}, open(POOL_FILE, "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+              state = {
+                  "mid_idx": 0, "done": False, "clean_mid": [],
+                  "stats": {
+                      "reposMerged": ok_repos, "removedBadKeywords": removed_kw,
+                      "removedUnder15Stars": removed_low, "mid15to300Total": len(mid_scan),
+                      "mid15to300Infected": 0, "infectedNames": [], "keptFdroidAndElite": len(keep_safe),
+                  }
+              }
+          else:
+              state = json.load(open(STATE_FILE, "r", encoding="utf-8"))
+              if state.get("done"): raise SystemExit(0)
+              pdata = json.load(open(POOL_FILE, "r", encoding="utf-8"))
+              keep_safe, mid_scan = pdata["keep_safe"], pdata["mid_scan"]
+
+          mid_idx, st, clean_mid = int(state["mid_idx"]), state["stats"], state.get("clean_mid") or []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+              while mid_idx < len(mid_scan) and (time.time() - t0) < MAX_SECONDS:
+                  batch = mid_scan[mid_idx:mid_idx+24]
+                  for i
