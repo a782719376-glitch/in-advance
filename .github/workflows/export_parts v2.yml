@@ -1,0 +1,161 @@
+name: Sivan Store - Export Index Parts
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sivan-export-parts
+  cancel-in-progress: false
+
+jobs:
+  export-parts:
+    name: Export Uncompressed F-Droid v2 JSON Parts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Generate Uncompressed Split F-Droid v2 JSONs
+        run: |
+          python3 - << 'EOF'
+          import hashlib, json, os, shutil, time
+
+          out_dir = "data"
+          cache_file = os.path.join(out_dir, "apps_cache.json")
+          manifest_file = os.path.join(out_dir, "manifest.json")
+
+          apps = []
+          if os.path.exists(cache_file):
+              with open(cache_file, "r", encoding="utf-8") as f:
+                  apps = json.load(f)
+          elif os.path.exists(manifest_file):
+              man = json.load(open(manifest_file, "r", encoding="utf-8"))
+              for ch in man.get("chunks") or []:
+                  p = os.path.join(out_dir, ch)
+                  if os.path.exists(p):
+                      apps.extend(json.load(open(p, "r", encoding="utf-8")))
+
+          def to_ms(d):
+              try:
+                  return int(time.mktime(time.strptime((d or "2024-01-01")[:10], "%Y-%m-%d")) * 1000)
+              except Exception:
+                  return 1704067200000
+
+          MAX_BYTES = 85 * 1024 * 1024  # حد آمن 85 ميجا لكل ملف (أقل من 95 ميجا)
+          shutil.rmtree("export", ignore_errors=True)
+          os.makedirs("export", exist_ok=True)
+
+          repo_header = {
+              "name": {"ar": "متجر سيفان", "en-US": "Sivan Store"},
+              "description": {"ar": "فهرس متجر سيفان الشامل بصيغة F-Droid v2", "en-US": "Sivan Store Universal F-Droid v2 Index"},
+              "timestamp": int(time.time() * 1000),
+          }
+
+          part_idx = 1
+          current_pkgs = {}
+          current_bytes = 250
+          exported_files = []
+          total_pkgs = 0
+
+          def flush_part():
+              global part_idx, current_pkgs, current_bytes
+              if not current_pkgs:
+                  return
+              fname = f"sivan-index-v2-part{part_idx}.json"
+              fpath = os.path.join("export", fname)
+              with open(fpath, "w", encoding="utf-8") as f:
+                  json.dump({"repo": repo_header, "packages": current_pkgs}, f, ensure_ascii=False, separators=(",", ":"))
+              sz_mb = round(os.path.getsize(fpath) / (1024 * 1024), 2)
+              exported_files.append((fname, len(current_pkgs), sz_mb))
+              part_idx += 1
+              current_pkgs = {}
+              current_bytes = 250
+
+          for app in apps:
+              pkg = (app.get("pkg") or app.get("id") or "").strip()
+              if not pkg:
+                  continue
+              name_ar = app.get("name") or app.get("nameEn") or pkg
+              name_en = app.get("nameEn") or name_ar
+              desc_ar = app.get("desc") or app.get("descEn") or ""
+              desc_en = app.get("descEn") or desc_ar
+              cats = [str(c) for c in (app.get("cats") or []) if c]
+
+              meta = {
+                  "name": {"ar": name_ar, "en-US": name_en},
+                  "summary": {"ar": desc_ar[:180], "en-US": desc_en[:180]},
+                  "description": {"ar": desc_ar, "en-US": desc_en},
+                  "authorName": app.get("devEn") or app.get("dev") or "Developer",
+                  "categories": cats,
+                  "license": app.get("license") or "",
+                  "sourceCode": app.get("repoUrl") or "",
+                  "added": to_ms(app.get("created")),
+                  "lastUpdated": to_ms(app.get("updated")),
+              }
+              if app.get("iconUrl"):
+                  meta["icon"] = {"en-US": {"name": app["iconUrl"]}}
+              if app.get("shotUrls"):
+                  meta["screenshots"] = {"phone": {"en-US": [{"name": u} for u in app["shotUrls"]]}}
+
+              versions = {}
+              ver_list = list(app.get("versions") or [])
+              if not ver_list and app.get("apkUrl"):
+                  ver_list = [{"version": app.get("version") or "1.0", "date": app.get("updated"), "sizeMB": app.get("sizeMB") or 10, "apkUrl": app["apkUrl"]}]
+
+              for idx_v, v in enumerate(ver_list):
+                  u = v.get("apkUrl") or app.get("apkUrl")
+                  if not u:
+                      continue
+                  vid = hashlib.sha256(f"{pkg}|{v.get('version')}|{u}".encode()).hexdigest()
+                  sz_bytes = int(float(v.get("sizeMB") or 10) * 1024 * 1024)
+                  versions[vid] = {
+                      "added": to_ms(v.get("date") or app.get("updated")),
+                      "file": {"name": u, "size": sz_bytes},
+                      "manifest": {"versionName": str(v.get("version") or "1.0"), "versionCode": max(1, len(ver_list) - idx_v)},
+                  }
+
+              if not versions:
+                  continue
+
+              entry_obj = {"metadata": meta, "versions": versions}
+              entry_size = len(json.dumps({pkg: entry_obj}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+              if current_pkgs and (current_bytes + entry_size > MAX_BYTES):
+                  flush_part()
+
+              current_pkgs[pkg] = entry_obj
+              current_bytes += entry_size
+              total_pkgs += 1
+
+          flush_part()
+
+          lines = ["### Exported Uncompressed Index Parts", f"- Total Apps: {total_pkgs}", f"- Total Files: {len(exported_files)}"]
+          for fn, cnt, mb in exported_files:
+              lines.append(f"- `export/{fn}`: {cnt} apps ({mb} MB)")
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          EOF
+
+      - name: Commit and push export/ files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A export/
+          if git diff --staged --quiet; then
+            echo "No export changes."
+          else
+            git commit -m "chore(export): uncompressed fdroid v2 json parts"
+            git pull --rebase origin "${{ github.ref_name }}" || true
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
