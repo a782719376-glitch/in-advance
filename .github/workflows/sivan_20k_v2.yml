@@ -1,0 +1,215 @@
+name: Sivan 20k Clean
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "15 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sivan-20k-clean
+  cancel-in-progress: false
+
+jobs:
+  clean-and-scan:
+    name: 250 Repos + Filter + ClamAV 15-300
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - name: Install ClamAV
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clamav clamav-daemon python3-requests
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam || true
+          sudo systemctl start clamav-daemon || sudo clamd || true
+
+      - name: Run Clean & Scan Pipeline
+        run: |
+          cat << 'PYEOF' > /tmp/run_clean.py
+          import os, json, time, glob, subprocess, tempfile
+          import requests
+
+          START_TIME = time.time()
+          MAX_SEC = 1080
+          MIN_STARS = 15
+          CLAM_MAX_STARS = 300
+          MAX_REPOS = 250
+
+          WHITELIST = {
+              "hypatia", "byedpi", "hiddify", "adaway", "blokada", "rethink",
+              "netguard", "orbot", "tor", "termux", "shizuku", "magisk",
+              "nekobox", "v2rayng", "sing-box", "clash", "amnezia"
+          }
+          BAD_WORDS = [
+              "rat ", "trojan", "keylogger", "stealer", "ransomware", "spyware",
+              "sms-bomber", "sms_bomber", "call-bomber", "bomber", "ddos",
+              "phishing", "carding", "bruteforce", "exploit", "payload",
+              "hack-android", "android-hack", "wifi-hack", "password-hack",
+              "crack-", "-cracked", "mod-apk", "lucky-patcher", "bunnylock"
+          ]
+          CORE_REPOS = [
+              "https://f-droid.org/repo",
+              "https://apt.izzysoft.de/fdroid/repo",
+              "https://guardianproject.info/fdroid/repo",
+              "https://store.nethunter.com/repo",
+              "https://microg.org/fdroid/repo",
+              "https://mobileapp.bitwarden.com/fdroid/repo",
+              "https://briarproject.org/fdroid/repo",
+              "https://freeyourgadget.codeberg.page/fdroid/repo",
+              "https://molly.im/fdroid/repo",
+              "https://fdroid.getsession.org/fdroid/repo",
+              "https://archive.newpipe.net/fdroid/repo",
+              "https://www.collaboraoffice.com/downloads/fdroid/repo",
+              "https://fdroid.libretro.com/repo",
+              "https://cdn.kde.org/android/stable-releases/fdroid/repo",
+              "https://calyxos.gitlab.io/calyx-fdroid-repo/fdroid/repo",
+              "https://divestos.org/fdroid/official",
+              "https://fdroid.fedilab.app/repo",
+              "https://secfirst.org/fdroid/repo"
+          ]
+
+          def load_existing():
+              apps = {}
+              for path in sorted(glob.glob("data/chunks/*.json")):
+                  try:
+                      with open(path, "r", encoding="utf-8") as f:
+                          data = json.load(f)
+                          items = data if isinstance(data, list) else data.get("apps", [])
+                          for a in items:
+                              pid = a.get("packageName") or a.get("id") or a.get("name")
+                              if pid:
+                                  apps[pid] = a
+                  except Exception:
+                      pass
+              return apps
+
+          def fetch_repo_urls():
+              urls = list(CORE_REPOS)
+              try:
+                  r = requests.get(
+                      "https://raw.githubusercontent.com/userkilled/FDroid-List-Repository/main/droidify_repos.json",
+                      timeout=20
+                  )
+                  if r.status_code == 200:
+                      for item in r.json():
+                          u = (item.get("address") or item.get("url") or "").strip().rstrip("/")
+                          if u.startswith("https://") and u not in urls:
+                              urls.append(u)
+                          if len(urls) >= MAX_REPOS:
+                              break
+              except Exception:
+                  pass
+              return urls[:MAX_REPOS]
+
+          def merge_fdroid_repos(apps, state):
+              if state.get("repos_merged"):
+                  return 0
+              added = 0
+              urls = fetch_repo_urls()
+              for base in urls:
+                  if time.time() - START_TIME > 420:
+                      break
+                  for idx_name in ("index-v2.json", "index-v1.json"):
+                      try:
+                          r = requests.get(f"{base}/{idx_name}", timeout=20)
+                          if r.status_code != 200:
+                              continue
+                          data = r.json()
+                          if idx_name == "index-v2.json" and "packages" in data:
+                              for pkg, pdata in data["packages"].items():
+                                  meta = pdata.get("metadata", {})
+                                  name = (meta.get("name") or {}).get("en-US") or pkg
+                                  desc = (meta.get("summary") or {}).get("en-US") or ""
+                                  vers = list((pdata.get("versions") or {}).values())
+                                  if not vers:
+                                      continue
+                                  v0 = vers[0]
+                                  apk_file = (v0.get("file") or {}).get("name", "")
+                                  if not apk_file:
+                                      continue
+                                  if pkg not in apps:
+                                      apps[pkg] = {
+                                          "packageName": pkg,
+                                          "name": name,
+                                          "summary": desc,
+                                          "source": "fdroid",
+                                          "repo": base,
+                                          "stars": 0,
+                                          "apkUrl": f"{base}/{apk_file.lstrip('/')}",
+                                          "clamav_status": "trusted_repo"
+                                      }
+                                      added += 1
+                          elif "apps" in data:
+                              pkgs = data.get("packages", {})
+                              for a in data["apps"]:
+                                  pkg = a.get("packageName")
+                                  if not pkg or pkg in apps:
+                                      continue
+                                  pvers = pkgs.get(pkg, [])
+                                  if not pvers:
+                                      continue
+                                  apk_name = pvers[0].get("apkName", "")
+                                  if not apk_name:
+                                      continue
+                                  apps[pkg] = {
+                                      "packageName": pkg,
+                                      "name": a.get("name") or pkg,
+                                      "summary": a.get("summary") or "",
+                                      "source": "fdroid",
+                                      "repo": base,
+                                      "stars": 0,
+                                      "apkUrl": f"{base}/{apk_name.lstrip('/')}",
+                                      "clamav_status": "trusted_repo"
+                                  }
+                                  added += 1
+                          break
+                      except Exception:
+                          continue
+              state["repos_merged"] = True
+              return added
+
+          def is_bad_keyword(app):
+              text = f"{app.get('name','')} {app.get('packageName','')} {app.get('summary','')}".lower()
+              for w in WHITELIST:
+                  if w in text:
+                      return False
+              for b in BAD_WORDS:
+                  if b in text:
+                      return True
+              return False
+
+          def clam_scan_apk(url):
+              if not url or not url.startswith("http"):
+                  return "skip"
+              tmp = None
+              try:
+                  with requests.get(url, stream=True, timeout=30) as r:
+                      if r.status_code != 200:
+                          return "unreachable"
+                      clen = int(r.headers.get("content-length") or 0)
+                      if clen > 120 * 1024 * 1024:
+                          return "too_large"
+                      fd, tmp = tempfile.mkstemp(suffix=".apk")
+                      os.close(fd)
+                      total = 0
+                      with open(tmp, "wb") as f:
+                          for chunk in r.iter_content(chunk_size=65536):
+                              if chunk:
+                                  total += len(chunk)
+                                  if total > 120 * 1024 * 1024:
+                                      return "too_large"
+                                  f.write(chunk)
+                  res = subprocess.run(
+                      ["clamdscan", "--no-summary", tmp],
+                      capture_output=True, text=True, timeout=60
+                  )
+                  out = (res.stdout + res.stderr).strip()
+                  if "FOUND" in out:
