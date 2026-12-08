@@ -1,5 +1,5 @@
 {
-  "totalApps": 35113,
+  "totalApps": 35423,
   "targetApps": 100000,
   "chunkSize": 100,
   "chunks": [
@@ -354,10 +354,13 @@
     "chunks/chunk-00349.json",
     "chunks/chunk-00350.json",
     "chunks/chunk-00351.json",
-    "chunks/chunk-00352.json"
+    "chunks/chunk-00352.json",
+    "chunks/chunk-00353.json",
+    "chunks/chunk-00354.json",
+    "chunks/chunk-00355.json"
   ],
   "searchDir": "search/",
   "searchPrefixLen": 2,
   "hasMore": true,
-  "progress": "399/440"
+  "progress": "411/440"
 }
