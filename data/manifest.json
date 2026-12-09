@@ -1,5 +1,5 @@
 {
-  "totalApps": 36083,
+  "totalApps": 36085,
   "targetApps": 100000,
   "chunkSize": 100,
   "chunks": [
@@ -367,6 +367,6 @@
   ],
   "searchDir": "search/",
   "searchPrefixLen": 2,
-  "hasMore": true,
-  "progress": "438/440"
+  "hasMore": false,
+  "progress": "440/440"
 }
