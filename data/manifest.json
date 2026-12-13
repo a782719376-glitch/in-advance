@@ -1,6 +1,7 @@
 {
-  "totalApps": 36085,
-  "targetApps": 100000,
+  "totalApps": 35937,
+  "withScreenshots": 7396,
+  "totalVersions": 159693,
   "chunkSize": 100,
   "chunks": [
     "chunks/chunk-00001.json",
@@ -362,11 +363,15 @@
     "chunks/chunk-00357.json",
     "chunks/chunk-00358.json",
     "chunks/chunk-00359.json",
-    "chunks/chunk-00360.json",
-    "chunks/chunk-00361.json"
+    "chunks/chunk-00360.json"
   ],
   "searchDir": "search/",
   "searchPrefixLen": 2,
-  "hasMore": false,
-  "progress": "440/440"
+  "searchFields": [
+    "name",
+    "desc",
+    "cats"
+  ],
+  "reposMerged": 44,
+  "hasMore": false
 }
