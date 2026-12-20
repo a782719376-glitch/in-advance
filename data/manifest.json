@@ -1,7 +1,7 @@
 {
-  "totalApps": 35937,
-  "withScreenshots": 7396,
-  "totalVersions": 159693,
+  "totalApps": 35969,
+  "withScreenshots": 7432,
+  "totalVersions": 159990,
   "chunkSize": 100,
   "chunks": [
     "chunks/chunk-00001.json",
